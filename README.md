@@ -1,5 +1,4 @@
 # Starship-Timer
-[![Ask DeepWiki](https://devin.ai/assets/askdeepwiki.png)](https://deepwiki.com/yoshhf/Starship-Timer)
 
 Starship-Timer is a sleek, minimalist focus timer designed to enhance productivity. It integrates seamlessly with [Obsidian](https://obsidian.md/) to automatically log your work and study sessions, helping you keep track of your progress without interrupting your workflow.
 
