@@ -1,21 +1,16 @@
 """Pembuatan dan pemutaran audio chime lokal tanpa dependensi eksternal."""
 
 import math
-import pathlib
 import struct
 import subprocess
 import sys
 import threading
 import wave
 
-# Gunakan sys._MEIPASS saat aplikasi dijalankan sebagai bundle PyInstaller
-if getattr(sys, "frozen", False):
-    _BASE = pathlib.Path(sys._MEIPASS)  # type: ignore[attr-defined]
-else:
-    _BASE = pathlib.Path(__file__).resolve().parent.parent
+from app_paths import asset_path, assets_dir
 
-ASSET_DIR = _BASE / "assets"
-CHIME_PATH = ASSET_DIR / "chime.wav"
+ASSET_DIR = assets_dir()
+CHIME_PATH = asset_path("chime.wav")
 
 
 def _generate_chime() -> None:

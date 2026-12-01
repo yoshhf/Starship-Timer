@@ -5,7 +5,11 @@ import os
 import pathlib
 import sqlite3
 import sys
+import threading
 from typing import Any, Dict, List
+
+# SQLite dipakai dari beberapa thread (timer sync & UI), jadi operasi diserialisasi.
+_DB_LOCK = threading.RLock()
 
 
 def _data_dir() -> pathlib.Path:
@@ -26,6 +30,7 @@ _LEGACY_HISTORY = CONFIG_DIR / "history.json"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "obsidian_daily_notes_path": "",
+    "obsidian_subfolder": "Timer",
     "obsidian_heading": "## ⏱️ Log Belajar",
     "log_format": "markdown_table",
     "date_format": "%Y-%m-%d",
@@ -65,10 +70,11 @@ _DB: sqlite3.Connection | None = None
 
 def _db() -> sqlite3.Connection:
     global _DB
-    if _DB is None:
-        _DB = _open_db()
-        _migrate_json()
-    return _DB
+    with _DB_LOCK:
+        if _DB is None:
+            _DB = _open_db()
+            _migrate_json()
+        return _DB
 
 
 def _migrate_json() -> None:
@@ -105,26 +111,29 @@ def _migrate_json() -> None:
 
 def get_config() -> Dict[str, Any]:
     """Mengambil konfigurasi gabungan antara nilai default dan database."""
-    rows = _db().execute("SELECT key, value FROM config").fetchall()
+    with _DB_LOCK:
+        rows = _db().execute("SELECT key, value FROM config").fetchall()
     stored = {r["key"]: json.loads(r["value"]) for r in rows}
     return {**DEFAULT_CONFIG, **stored}
 
 
 def set_config(updates: Dict[str, Any]) -> None:
     """Menyimpan pembaruan konfigurasi ke SQLite."""
-    db = _db()
-    for k, v in updates.items():
-        db.execute(
-            "INSERT INTO config(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (k, json.dumps(v, ensure_ascii=False)),
-        )
-    db.commit()
+    with _DB_LOCK:
+        db = _db()
+        for k, v in updates.items():
+            db.execute(
+                "INSERT INTO config(key,value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, json.dumps(v, ensure_ascii=False)),
+            )
+        db.commit()
 
 
 def get_history() -> List[dict]:
     """Mengambil seluruh riwayat sesi terurut dari yang paling lama."""
-    rows = _db().execute("SELECT data FROM sessions ORDER BY rowid ASC").fetchall()
+    with _DB_LOCK:
+        rows = _db().execute("SELECT data FROM sessions ORDER BY rowid ASC").fetchall()
     result = []
     for r in rows:
         try:
@@ -139,26 +148,28 @@ def append_history(entry: dict) -> None:
     sid = entry.get("session_id", "")
     if not sid:
         return
-    _db().execute(
-        "INSERT OR REPLACE INTO sessions(session_id,data) VALUES(?,?)",
-        (sid, json.dumps(entry, ensure_ascii=False)),
-    )
-    _db().commit()
+    with _DB_LOCK:
+        _db().execute(
+            "INSERT OR REPLACE INTO sessions(session_id,data) VALUES(?,?)",
+            (sid, json.dumps(entry, ensure_ascii=False)),
+        )
+        _db().commit()
 
 
 def update_history_entry(session_id: str, updates: dict) -> bool:
     """Memperbarui sebagian field pada entri sesi berdasarkan session_id."""
-    db = _db()
-    row = db.execute(
-        "SELECT data FROM sessions WHERE session_id=?", (session_id,)
-    ).fetchone()
-    if not row:
-        return False
-    entry = json.loads(row["data"])
-    entry.update(updates)
-    db.execute(
-        "UPDATE sessions SET data=? WHERE session_id=?",
-        (json.dumps(entry, ensure_ascii=False), session_id),
-    )
-    db.commit()
+    with _DB_LOCK:
+        db = _db()
+        row = db.execute(
+            "SELECT data FROM sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
+        if not row:
+            return False
+        entry = json.loads(row["data"])
+        entry.update(updates)
+        db.execute(
+            "UPDATE sessions SET data=? WHERE session_id=?",
+            (json.dumps(entry, ensure_ascii=False), session_id),
+        )
+        db.commit()
     return True

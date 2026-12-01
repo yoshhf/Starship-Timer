@@ -1,6 +1,7 @@
 """Halaman riwayat sesi dan statistik fokus harian."""
 
 from itertools import groupby
+import queue
 import threading
 import tkinter as tk
 
@@ -30,8 +31,23 @@ class _Separator(tk.Frame):
 class HistoryView(tk.Frame):
     def __init__(self, master, **kw):
         super().__init__(master, bg=BG, **kw)
+        self._events: queue.Queue = queue.Queue()
         self._build()
         self._refresh()
+        self.after(100, self._drain_events)
+
+    def _drain_events(self):
+        try:
+            while True:
+                self._events.get_nowait()
+                self._refresh()
+        except queue.Empty:
+            pass
+        try:
+            if self.winfo_exists():
+                self.after(100, self._drain_events)
+        except tk.TclError:
+            pass
 
     def _build(self):
         top = tk.Frame(self, bg=BG)
@@ -179,6 +195,6 @@ class HistoryView(tk.Frame):
             for s in pending:
                 ok = append_session(s)
                 (mark_synced if ok else mark_failed)(s["session_id"])
-            self.after(0, self._refresh)
+            self._events.put("refresh")
 
         threading.Thread(target=_do, daemon=True).start()

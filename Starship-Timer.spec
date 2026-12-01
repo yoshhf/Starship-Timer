@@ -5,7 +5,10 @@ a = Analysis(
     ['C:/Project/oher/StarShip - Timer/starship-timer/main.py'],
     pathex=['C:/Project/oher/StarShip - Timer/starship-timer/src'],
     binaries=[],
-    datas=[('C:/Project/oher/StarShip - Timer/starship-timer/assets/chime.wav', 'assets')],
+    datas=[
+        ('C:/Project/oher/StarShip - Timer/starship-timer/assets/chime.wav', 'assets'),
+        ('C:/Project/oher/StarShip - Timer/starship-timer/assets/icon.ico', 'assets'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -35,4 +38,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['C:/Project/oher/StarShip - Timer/starship-timer/assets/icon.ico'],
 )

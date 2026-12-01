@@ -108,6 +108,84 @@ class TestTimerEngineFlowtime(unittest.TestCase):
         self.assertFalse(finished.is_set())
 
 
+class TestTimerEnginePauseResume(unittest.TestCase):
+    def test_pause_keeps_elapsed_and_resume_does_not_jump(self):
+        engine = TimerEngine(preset="Pomodoro", focus_seconds=30)
+        engine.start()
+        time.sleep(0.4)
+        engine.pause()
+        paused_elapsed = engine.elapsed
+
+        time.sleep(0.3)
+        self.assertAlmostEqual(engine.elapsed, paused_elapsed, delta=0.05)
+
+        engine.resume()
+        time.sleep(0.05)
+        # Waktu tidak boleh melonjak ke durasi sebenarnya saat resume.
+        self.assertAlmostEqual(engine.elapsed, paused_elapsed, delta=0.15)
+        engine.reset()
+
+    def test_double_pause_resume_stays_consistent(self):
+        engine = TimerEngine(preset="Pomodoro", focus_seconds=60)
+        engine.start()
+        time.sleep(0.2)
+        engine.pause()
+        first = engine.elapsed
+        time.sleep(0.1)
+        engine.resume()
+        time.sleep(0.2)
+        engine.pause()
+        second = engine.elapsed
+        self.assertGreaterEqual(second, first)
+        self.assertLess(second - first, 1.0)
+        engine.reset()
+
+
+class TestTimerEngineBreakCycle(unittest.TestCase):
+    def test_pre_break_countdown_then_break(self):
+        events = []
+        done = threading.Event()
+
+        def _finish_break():
+            events.append("break_done")
+            done.set()
+
+        engine = TimerEngine(
+            preset="Pomodoro",
+            focus_seconds=1,
+            break_seconds=1,
+            pre_break_seconds=0.2,
+            on_finish=lambda: events.append("finish"),
+            on_pre_break_tick=lambda r: events.append("pre"),
+            on_break_start=lambda: events.append("break_start"),
+            on_break_finish=_finish_break,
+        )
+        engine.start()
+
+        self.assertTrue(done.wait(timeout=5), "siklus istirahat tidak selesai")
+        self.assertEqual(events[0], "finish")
+        self.assertIn("pre", events)
+        self.assertIn("break_start", events)
+        self.assertEqual(events[-1], "break_done")
+        self.assertEqual(engine.state, "idle")
+
+    def test_skip_break_returns_to_idle(self):
+        started = threading.Event()
+
+        engine = TimerEngine(
+            preset="Pomodoro",
+            focus_seconds=1,
+            break_seconds=30,
+            pre_break_seconds=0.1,
+            on_break_start=lambda: started.set(),
+        )
+        engine.start()
+        self.assertTrue(started.wait(timeout=4))
+        engine.skip_break()
+        time.sleep(0.1)
+        self.assertEqual(engine.state, "idle")
+
+
 class TestPresets(unittest.TestCase):
     def test_all_presets_exist(self):
         for name in ("Pomodoro", "Deep Work", "Long Focus", "Custom", "Flowtime"):

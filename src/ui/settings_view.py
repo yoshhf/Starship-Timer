@@ -1,10 +1,13 @@
 """Halaman pengaturan aplikasi (Obsidian, timer custom, kategori, notifikasi)."""
 
 import pathlib
+import queue
+import threading
 import tkinter as tk
 from tkinter import filedialog
 
 from config_manager import get_config, set_config
+from obsidian_sync import migrate_notes
 
 BG = "#111114"
 SURF = "#18181C"
@@ -61,7 +64,41 @@ class SettingsView(tk.Frame):
         self._on_save = on_save
         self._cfg = get_config()
         self._canvas: tk.Canvas | None = None
+        self._jobs: "queue.Queue[tuple[str, int]]" = queue.Queue()
+        self._migrating = False
         self._build()
+        self.after(250, self._drain_jobs)
+
+    def _drain_jobs(self):
+        try:
+            while True:
+                kind, count = self._jobs.get_nowait()
+                if kind == "migrate":
+                    self._migrating = False
+                    self._migrate_btn.configure(text="Rapikan catatan", fg=ACC)
+                    if count:
+                        self._saved_lbl.configure(
+                            text=f"✓ {count} catatan dirapikan", fg=OK
+                        )
+                    else:
+                        self._saved_lbl.configure(text="✓ Catatan sudah rapi", fg=OK)
+                    self.after(3000, self._clear_saved_label)
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            if self.winfo_exists():
+                self.after(250, self._drain_jobs)
+        except tk.TclError:
+            pass
+
+    def _clear_saved_label(self):
+        try:
+            if self._saved_lbl.winfo_exists():
+                self._saved_lbl.configure(text="")
+        except tk.TclError:
+            pass
 
     def _build(self):
         top = tk.Frame(self, bg=BG)
@@ -94,13 +131,37 @@ class SettingsView(tk.Frame):
 
         self._path_var = tk.StringVar(value=self._cfg.get("obsidian_daily_notes_path", ""))
         self._row_input(
-            p, "Daily Notes folder", self._path_var,
+            p, "Folder vault Obsidian", self._path_var,
             readonly=True, btn_text="Browse", btn_cmd=self._pick_folder,
         )
 
+        self._subfolder_var = tk.StringVar(
+            value=self._cfg.get("obsidian_subfolder", "Timer")
+        )
+        self._row_input(
+            p, "Subfolder (dashboard & arsip)", self._subfolder_var
+        )
+
         self._obs_status = tk.Label(p, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
-        self._obs_status.pack(anchor="w", padx=24, pady=(2, 8))
+        self._obs_status.pack(anchor="w", padx=24, pady=(4, 2))
+        self._obs_preview = tk.Label(p, text="", bg=BG, fg=DIM, font=("Segoe UI", 9))
+        self._obs_preview.pack(anchor="w", padx=24, pady=(0, 4))
         self._update_obs_status()
+        self._subfolder_var.trace_add("write", lambda *_: self._update_obs_status())
+
+        self._migrate_btn = tk.Label(
+            p, text="Rapikan catatan", bg=SURF, fg=ACC,
+            font=("Segoe UI", 9), padx=12, pady=6, cursor="hand2",
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self._migrate_btn.pack(anchor="w", padx=24, pady=(2, 8))
+        self._migrate_btn.bind("<Button-1>", lambda e: self._start_migrate())
+        self._migrate_btn.bind(
+            "<Enter>", lambda e: self._migrate_btn.configure(fg=TEXT)
+        )
+        self._migrate_btn.bind(
+            "<Leave>", lambda e: self._migrate_btn.configure(fg=ACC)
+        )
 
         self._heading_var = tk.StringVar(value=self._cfg.get("obsidian_heading", "## ⏱️ Log Belajar"))
         self._row_input(p, "Heading log", self._heading_var)
@@ -313,21 +374,57 @@ class SettingsView(tk.Frame):
             self._render_categories()
 
     def _pick_folder(self):
-        folder = filedialog.askdirectory(title="Pilih folder Daily Notes Obsidian")
+        folder = filedialog.askdirectory(title="Pilih folder vault Obsidian")
         if folder:
             self._path_var.set(folder)
             self._update_obs_status()
 
+    def _target_subfolder(self) -> str:
+        raw = self._subfolder_var.get().strip().replace("\\", "/")
+        parts = [p for p in raw.split("/") if p.strip() and p not in (".", "..")]
+        return "/".join(p.strip() for p in parts) or "Timer"
+
     def _update_obs_status(self):
         path = self._path_var.get()
+        sub = self._target_subfolder()
         if not path:
             self._obs_status.configure(
                 text="Belum dikonfigurasi — sesi tersimpan sebagai pending sync", fg=WARN
             )
+            self._obs_preview.configure(text="")
         elif pathlib.Path(path).is_dir():
             self._obs_status.configure(text=f"✓ {path}", fg=OK)
+            self._obs_preview.configure(
+                text=f"→ {sub}/Dashboard.md  ·  {sub}/{{tahun}}/{{bulan}}/{{tanggal}}.md"
+            )
         else:
             self._obs_status.configure(text="Folder tidak ditemukan", fg=ERR)
+            self._obs_preview.configure(text="")
+
+    def _start_migrate(self):
+        if self._migrating:
+            return
+        path = self._path_var.get().strip()
+        if not path:
+            self._saved_lbl.configure(text="Pilih folder vault dulu", fg=WARN)
+            return
+
+        set_config({
+            "obsidian_daily_notes_path": path,
+            "obsidian_subfolder": self._target_subfolder(),
+        })
+        self._migrating = True
+        self._migrate_btn.configure(text="Merapikan...", fg=DIM)
+
+        def work():
+            try:
+                count = migrate_notes()
+            except Exception as exc:
+                print(f"[Settings] migrasi gagal: {exc}")
+                count = 0
+            self._jobs.put(("migrate", count))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _save(self):
         try:
@@ -343,6 +440,7 @@ class SettingsView(tk.Frame):
 
         set_config({
             "obsidian_daily_notes_path": self._path_var.get().strip(),
+            "obsidian_subfolder": self._target_subfolder(),
             "obsidian_heading": self._heading_var.get().strip(),
             "log_format": self._fmt_var.get(),
             "default_preset": self._preset_var.get(),
@@ -354,7 +452,8 @@ class SettingsView(tk.Frame):
             "always_on_top": self._aot_var.get(),
         })
         self._update_obs_status()
-        self._saved_lbl.configure(text="✓ Tersimpan")
+        self._saved_lbl.configure(text="✓ Tersimpan", fg=OK)
         self.after(2000, lambda: self._saved_lbl.configure(text=""))
         if self._on_save:
             self._on_save()
+        self._start_migrate()

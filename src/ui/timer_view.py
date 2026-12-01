@@ -1,8 +1,10 @@
 """Halaman utama timer dengan FlipClock, pilihan kategori, Focus Mode, dan Mini Mode."""
 
+import queue
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+from math import ceil
 from tkinter import messagebox
 
 from config_manager import get_config
@@ -253,6 +255,8 @@ class TimerView(tk.Frame):
         self._mini_win: tk.Toplevel | None = None
         self._active_preset: str = "Pomodoro"
         self._focus_mode = False
+        # Semua callback dari thread timer dikirim lewat queue lalu diproses di main thread.
+        self._events: queue.Queue = queue.Queue()
         self._build()
 
     def _build(self):
@@ -316,6 +320,24 @@ class TimerView(tk.Frame):
         self._prog_bar = tk.Frame(self._prog_bg, bg=ACC, height=2)
         self._prog_bar.place(x=0, y=0, relwidth=0.0, relheight=1.0)
 
+        # Banner mode istirahat (disembunyikan sampai timer fokus selesai).
+        self._break_banner = tk.Frame(
+            body, bg=SURF, highlightthickness=1, highlightbackground=BORDER,
+        )
+        self._break_lbl = tk.Label(
+            self._break_banner, text="", bg=SURF, fg=OK,
+            font=("Segoe UI", 10), anchor="w",
+        )
+        self._break_lbl.pack(side="left", padx=12, pady=8, fill="x", expand=True)
+        self._break_skip = tk.Label(
+            self._break_banner, text="Lewati", bg=SURF, fg=DIM,
+            font=("Segoe UI", 9), padx=10, cursor="hand2",
+        )
+        self._break_skip.pack(side="right", padx=10)
+        self._break_skip.bind("<Button-1>", lambda e: self._skip_break())
+        self._break_skip.bind("<Enter>", lambda e: self._break_skip.configure(fg=TEXT))
+        self._break_skip.bind("<Leave>", lambda e: self._break_skip.configure(fg=DIM))
+
         self._inputs = tk.Frame(body, bg=BG)
         self._inputs.pack(fill="x", padx=24, pady=(20, 0))
 
@@ -367,12 +389,48 @@ class TimerView(tk.Frame):
         self._sync_lbl.pack(anchor="w", padx=24, pady=(8, 24))
 
         self.after(200, self._bind_space)
+        self.after(60, self._drain_events)
         self._reset_clock_display()
+
+    # ------------------------------------------------------------------ events
+
+    def _drain_events(self):
+        try:
+            while True:
+                self._handle_event(self._events.get_nowait())
+        except queue.Empty:
+            pass
+        except tk.TclError:
+            return
+        try:
+            if self.winfo_exists():
+                self.after(60, self._drain_events)
+        except tk.TclError:
+            pass
+
+    def _handle_event(self, event):
+        kind = event[0]
+        if kind == "tick":
+            self._tick_ui(event[1], event[2], event[3])
+        elif kind == "finish":
+            self._handle_finish()
+        elif kind == "pre_break":
+            self._handle_pre_break(event[1])
+        elif kind == "break_start":
+            self._handle_break_start()
+        elif kind == "break_tick":
+            self._handle_break_tick(event[1])
+        elif kind == "break_done":
+            self._handle_break_done()
+        elif kind == "sync":
+            self._handle_sync(event[1])
 
     def on_mousewheel(self, event):
         if hasattr(self, "_canvas") and self._canvas.winfo_exists():
             if self._body.winfo_reqheight() > self._canvas.winfo_height():
                 self._canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
+    # ------------------------------------------------------------------ preset
 
     def _update_preset_strip(self):
         sel = self._preset_var.get()
@@ -390,6 +448,7 @@ class TimerView(tk.Frame):
     def _reset_clock_display(self):
         p = self._preset_var.get()
         cfg = get_config()
+        self._hide_break_banner()
         if p == "Flowtime":
             self._flip.set_time("00:00", color=ACC2)
         elif p == "Custom":
@@ -414,13 +473,21 @@ class TimerView(tk.Frame):
             self._reset_clock_display()
 
     def get_mini_state(self) -> tuple[str, str, str, str]:
-        """Mengembalikan ringkasan status timer untuk mini player."""
+        """Mengembalikan ringkasan status timer untuk mini player dan tray."""
         cfg = get_config()
-        p = self._active_preset if (self._engine and self._engine.state != "idle") else self._preset_var.get()
+        engine = self._engine
+        state = engine.state if engine else "idle"
+        p = self._active_preset if state != "idle" else self._preset_var.get()
         flowtime = p == "Flowtime"
-        if self._engine and self._engine.state != "idle":
-            t_str = _fmt(self._engine.elapsed if flowtime else self._engine.remaining)
-            state = self._engine.state
+
+        if engine and state == "breaking":
+            t_str, color, label = _fmt(engine.break_remaining), OK, "istirahat"
+        elif engine and state == "pre_break":
+            t_str, color, label = _fmt(engine.pre_break_remaining), WARN, "siap istirahat"
+        elif engine and state != "idle":
+            t_str = _fmt(engine.elapsed if flowtime else engine.remaining)
+            color = ACC2 if flowtime else TEXT
+            label = state
         else:
             if flowtime:
                 t_str = "00:00"
@@ -428,10 +495,12 @@ class TimerView(tk.Frame):
                 t_str = _fmt(int(cfg.get("custom_focus_min", 25) * 60))
             else:
                 t_str = _fmt(PRESETS.get(p, PRESETS["Pomodoro"])["focus"])
-            state = "ready"
-        color = ACC2 if flowtime else TEXT
+            color, label = TEXT, "ready"
+
         topic = (self._session["topic"] if self._session else self._topic_var.get().strip()) or "Starship"
-        return t_str, color, topic, state
+        return t_str, color, topic, label
+
+    # ------------------------------------------------------------------ engine
 
     def _make_engine(self) -> TimerEngine:
         cfg = get_config()
@@ -447,22 +516,29 @@ class TimerView(tk.Frame):
         return TimerEngine(
             preset=p, focus_seconds=focus, break_seconds=brk, flowtime=flowtime,
             on_tick=self._on_tick, on_finish=self._on_focus_done,
-            on_break_start=self._on_break_start, on_break_finish=self._on_break_done,
+            on_pre_break_tick=self._on_pre_break_tick,
+            on_break_start=self._on_break_start,
+            on_break_tick=self._on_break_tick,
+            on_break_finish=self._on_break_done,
         )
 
     def _set_start_btn(self, text: str, bg: str, fg: str):
         self._btn_start.configure(text=text, bg=bg, fg=fg)
-        if hasattr(self, "_fc_start") and self._fc_start.winfo_exists():
+        if getattr(self, "_fc_start", None) is not None and self._fc_start.winfo_exists():
             self._fc_start.configure(text=text, bg=bg, fg=fg)
 
     def _on_start_pause(self):
-        if self._engine is None or self._engine.state == "idle":
+        state = self._engine.state if self._engine else "idle"
+        if state in ("pre_break", "breaking"):
+            self._skip_break()
+            return
+        if state == "idle":
             self._start_session()
-        elif self._engine.state == "running":
+        elif state == "running":
             self._engine.pause()
             self._set_start_btn("Resume", SURF, ACC)
             self._state_lbl.configure(text="paused")
-        elif self._engine.state == "paused":
+        elif state == "paused":
             self._engine.resume()
             self._set_start_btn("Pause", ACC, "#FFF")
             self._state_lbl.configure(text="focusing")
@@ -490,19 +566,21 @@ class TimerView(tk.Frame):
             focus_seconds=focus_s,
         )
         self._engine = self._make_engine()
+        self._hide_break_banner()
         self._set_start_btn("Pause", ACC, "#FFF")
         self._state_lbl.configure(text="focusing")
         self._sync_lbl.configure(text="")
         self._engine.start()
 
     def _on_reset(self):
-        if self._engine and self._engine.state in ("running", "paused"):
+        if self._engine and self._engine.state in ("running", "paused", "pre_break", "breaking"):
             if not messagebox.askyesno("Reset", "Batalkan sesi ini?", icon="warning"):
                 return
         if self._engine:
             self._engine.reset()
             self._engine = None
         self._session = None
+        self._hide_break_banner()
         self._set_start_btn("Start", ACC, "#FFF")
         self._sync_lbl.configure(text="")
         self._reset_clock_display()
@@ -512,7 +590,18 @@ class TimerView(tk.Frame):
             return
         actual = self._engine.finish_early()
         self._engine = None
-        self._finalise(actual)
+        self._hide_break_banner()
+        self._commit_session(actual)
+        self._state_lbl.configure(text="done ✓")
+        self._prog_bar.place(relwidth=1.0)
+
+    def _skip_break(self):
+        if self._engine:
+            self._engine.skip_break()
+        self._engine = None
+        self._hide_break_banner()
+        self._set_start_btn("Start", ACC, "#FFF")
+        self._reset_clock_display()
 
     def _on_space(self, event: tk.Event):
         if isinstance(self.focus_get(), (tk.Entry, tk.Text)):
@@ -525,65 +614,143 @@ class TimerView(tk.Frame):
         except Exception:
             pass
 
+    # ------------------------------------------------------- timer callbacks
+
     def _on_tick(self, elapsed: float, remaining: float):
         p = self._active_preset
         flowtime = p == "Flowtime"
         display = _fmt(elapsed) if flowtime else _fmt(remaining)
         color = ACC2 if flowtime else TEXT
         ratio = 0.0
-        if not flowtime and self._engine and self._engine.focus_seconds > 0:
-            ratio = min(elapsed / self._engine.focus_seconds, 1.0)
-        self.after(0, lambda d=display, c=color, r=ratio: self._tick_ui(d, c, r))
+        engine = self._engine
+        if not flowtime and engine and engine.focus_seconds > 0:
+            ratio = min(elapsed / engine.focus_seconds, 1.0)
+        self._events.put(("tick", display, color, ratio))
 
     def _tick_ui(self, display: str, color: str, ratio: float):
         self._flip.set_time(display, color=color)
         self._prog_bar.place(relwidth=ratio)
 
     def _on_focus_done(self):
-        if self._engine and self._session:
-            actual = self._engine.elapsed
-            self.after(0, lambda: self._finalise(actual))
+        self._events.put(("finish",))
+
+    def _on_pre_break_tick(self, remaining: float):
+        self._events.put(("pre_break", remaining))
 
     def _on_break_start(self):
-        self.after(0, lambda: [
-            self._state_lbl.configure(text="break"),
-            play_chime(),
-            _notify("Starship", "Fokus selesai — istirahat sebentar."),
-        ])
+        self._events.put(("break_start",))
+
+    def _on_break_tick(self, remaining: float):
+        self._events.put(("break_tick", remaining))
 
     def _on_break_done(self):
-        self.after(0, lambda: [
-            self._state_lbl.configure(text="ready"),
-            self._set_start_btn("Start", ACC, "#FFF"),
-            self._prog_bar.place(relwidth=0.0),
-            play_chime(),
-            _notify("Starship", "Istirahat selesai — siap fokus lagi?"),
-        ])
+        self._events.put(("break_done",))
 
-    def _finalise(self, actual: float):
-        cfg = get_config()
-        session = finish_session(self._session, actual)
-        self._session = None
+    # ---------------------------------------------------------- event handler
+
+    def _handle_finish(self):
+        engine = self._engine
+        if not engine or not self._session:
+            return
+        will_break = engine.break_seconds > 0 and not engine.flowtime
+        self._commit_session(engine.elapsed)
+        if not will_break:
+            self._engine = None
+            self._state_lbl.configure(text="done ✓")
+            self._prog_bar.place(relwidth=1.0)
+
+    def _handle_pre_break(self, remaining: float):
+        if not self._engine:
+            return
+        self._show_break_banner("Sesi selesai — istirahat segera dimulai")
+        self._state_lbl.configure(text=f"istirahat dalam {max(0, ceil(remaining))} detik")
+        self._flip.set_time(_fmt(remaining), color=WARN)
+        engine = self._engine
+        if engine and engine.pre_break_seconds > 0:
+            self._prog_bar.place(relwidth=max(0.0, min(remaining / engine.pre_break_seconds, 1.0)))
+
+    def _handle_break_start(self):
+        if not self._engine:
+            return
+        self._show_break_banner("☕ Mode Istirahat — rehat sejenak")
+        self._state_lbl.configure(text="istirahat")
+        self._set_start_btn("Lewati", SURF, OK)
+        self._chime()
+        self._notify_cfg("Starship", "Waktunya istirahat sejenak ☕")
+
+    def _handle_break_tick(self, remaining: float):
+        if not self._engine:
+            return
+        self._flip.set_time(_fmt(remaining), color=OK)
+        engine = self._engine
+        if engine and engine.break_seconds > 0:
+            self._prog_bar.place(
+                relwidth=max(0.0, min(1.0 - remaining / engine.break_seconds, 1.0))
+            )
+
+    def _handle_break_done(self):
+        if self._engine is None:
+            return
         self._engine = None
+        self._hide_break_banner()
         self._set_start_btn("Start", ACC, "#FFF")
-        self._state_lbl.configure(text="done ✓")
-        self._prog_bar.place(relwidth=1.0)
-        play_chime()
-        _notify("Starship", "Sesi selesai — log tersimpan.")
+        self._reset_clock_display()
+        self._chime()
+        self._notify_cfg("Starship", "Istirahat selesai — siap fokus lagi?")
+
+    def _handle_sync(self, ok: bool):
+        if ok:
+            self._sync_lbl.configure(text="synced to obsidian", fg=OK)
+        else:
+            self._sync_lbl.configure(text="pending sync", fg=WARN)
+
+    def _commit_session(self, actual: float):
+        session = self._session
+        if not session:
+            return
+        self._session = None
+        session = finish_session(session, actual)
+        self._set_start_btn("Start", ACC, "#FFF")
+        self._sync_lbl.configure(text="")
+        if self._engine is None:
+            self._state_lbl.configure(text="done ✓")
+            self._prog_bar.place(relwidth=1.0)
+        self._chime()
+        self._notify_cfg("Starship", "Sesi selesai — log tersimpan.")
+
+        cfg = get_config()
 
         def _sync():
             ok = False
             if cfg.get("obsidian_daily_notes_path"):
                 ok = append_session(session)
-            sid = session["session_id"]
-            if ok:
-                mark_synced(sid)
-                self.after(0, lambda: self._sync_lbl.configure(text="synced to obsidian", fg=OK))
-            else:
-                mark_failed(sid)
-                self.after(0, lambda: self._sync_lbl.configure(text="pending sync", fg=WARN))
+            (mark_synced if ok else mark_failed)(session["session_id"])
+            self._events.put(("sync", ok))
 
         threading.Thread(target=_sync, daemon=True).start()
+
+    # ------------------------------------------------------------------ extras
+
+    def _chime(self):
+        if get_config().get("sound_enabled", True):
+            play_chime()
+
+    def _notify_cfg(self, title: str, msg: str):
+        if get_config().get("notifications_enabled", True):
+            _notify(title, msg)
+
+    def _show_break_banner(self, text: str):
+        if not hasattr(self, "_break_banner"):
+            return
+        self._break_lbl.configure(text=text)
+        if not self._break_banner.winfo_manager():
+            self._break_banner.pack(
+                fill="x", padx=24, pady=(12, 0), before=self._clock_wrap
+            )
+
+    def _hide_break_banner(self):
+        if hasattr(self, "_break_banner") and self._break_banner.winfo_manager():
+            self._break_banner.pack_forget()
 
     def _toggle_focus(self, _=None):
         self._focus_mode = not self._focus_mode
@@ -658,10 +825,8 @@ class TimerView(tk.Frame):
         def _refresh():
             if not win.winfo_exists():
                 return
-            if self._engine:
-                p = self._active_preset
-                val = _fmt(self._engine.elapsed if p == "Flowtime" else self._engine.remaining)
-                mc.configure(text=val, fg=ACC2 if p == "Flowtime" else TEXT)
+            t_str, color, _, _ = self.get_mini_state()
+            mc.configure(text=t_str, fg=color)
             win.after(300, _refresh)
 
         _refresh()

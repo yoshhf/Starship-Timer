@@ -7,6 +7,7 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parent
 ASSETS_DIR = ROOT / "assets"
 CHIME_WAV = ASSETS_DIR / "chime.wav"
+ICON_ICO = ASSETS_DIR / "icon.ico"
 
 if not CHIME_WAV.exists():
     sys.path.insert(0, str(ROOT / "src"))
@@ -22,6 +23,12 @@ cmd = [
     "--windowed",
     "--name", "Starship-Timer",
     "--add-data", f"{CHIME_WAV}{SEP}assets",
+]
+
+if ICON_ICO.exists():
+    cmd += ["--add-data", f"{ICON_ICO}{SEP}assets", "--icon", str(ICON_ICO)]
+
+cmd += [
     "--paths", str(ROOT / "src"),
     str(ROOT / "main.py"),
 ]

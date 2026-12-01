@@ -3,6 +3,7 @@
 import tkinter as tk
 import customtkinter as ctk
 
+from app_paths import asset_path
 from config_manager import get_config, set_config
 from sound_manager import ensure_chime_exists
 from ui.history_view import HistoryView
@@ -78,6 +79,7 @@ class MainWindow(ctk.CTk):
         cfg = get_config()
         self.attributes("-topmost", cfg.get("always_on_top", False))
 
+        self._apply_icon()
         ensure_chime_exists()
 
         self._timer_view: TimerView | None = None
@@ -93,6 +95,21 @@ class MainWindow(ctk.CTk):
 
         self.bind_all("<MouseWheel>", self._route_mousewheel)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _apply_icon(self):
+        """Memakai ikon dari folder assets untuk judul window dan taskbar."""
+        ico = asset_path("icon.ico")
+        if not ico.exists():
+            return
+        try:
+            self.iconbitmap(str(ico))
+        except Exception:
+            pass
+        try:
+            # Default icon untuk Toplevel tambahan (mini player & tray).
+            self.iconbitmap(default=str(ico))
+        except Exception:
+            pass
 
     def _build_layout(self):
         nav = tk.Frame(self, bg=SURF, width=NAV_W)
@@ -168,6 +185,10 @@ class MainWindow(ctk.CTk):
             self._active_view.pack(fill="both", expand=True)
 
     def _on_settings_saved(self):
+        cfg = get_config()
+        aot = cfg.get("always_on_top", False)
+        self.attributes("-topmost", aot)
+        self._pin.draw(ACC if aot else DIM)
         if self._timer_view:
             self._timer_view.on_settings_changed()
 
@@ -194,7 +215,7 @@ class MainWindow(ctk.CTk):
         x = sw - pw - 16
         y = sh - ph - 52
 
-        t = tk.Toplevel()
+        t = tk.Toplevel(self)
         t.geometry(f"{pw}x{ph}+{x}+{y}")
         t.overrideredirect(True)
         t.attributes("-topmost", True)
@@ -277,7 +298,10 @@ class MainWindow(ctk.CTk):
                 t_str, color, topic, state = self._timer_view.get_mini_state()
                 topic_lbl.configure(text=f"{topic[:20]} · {state}")
                 mini_flip.set_time(t_str, color=color)
-                play_lbl.configure(text="⏸" if state == "running" else "▶")
+                if state in ("breaking", "pre_break"):
+                    play_lbl.configure(text="⏭")
+                else:
+                    play_lbl.configure(text="⏸" if state == "running" else "▶")
             t.after(250, _refresh_tray)
 
         _refresh_tray()
